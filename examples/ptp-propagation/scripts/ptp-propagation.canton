@@ -1,0 +1,100 @@
+// A 에만 PartyToParticipant(PTP) proposal 을 제출했을 때, 같은 synchronizer 에 연결된 B 에
+// (B 가 서명하기 전, pending 상태로) 전달되는지 확인합니다.
+//
+// 케이스
+//   1. 신규 party (A namespace) -> B 단독 호스팅          (멀티호스팅 아님)
+//   2. A 에 호스팅된 기존 party -> A+B 멀티호스팅
+//   3. A 에 호스팅된 기존 party -> B 단독으로 이전        (멀티호스팅 아님)
+//
+// 각 케이스 순서
+//   a) A 에서만 propose
+//   b) B 의 Synchronizer store 에 proposal 이 나타나는지, 서명자가 A 뿐인지 확인
+//   c) B 가 같은 mapping 을 propose(= 서명 추가)하면 A, B 양쪽에서 확정되는지 확인
+//
+// party 이름에 실행 시각을 붙이므로 여러 번 실행해도 됩니다. 검증이 하나라도 실패하면 예외로 종료합니다.
+import com.digitalasset.canton.admin.api.client.data.topology.ListPartyToParticipantResult
+import com.digitalasset.canton.console.ParticipantReference
+import com.digitalasset.canton.topology._
+import com.digitalasset.canton.topology.admin.grpc.TopologyStoreId
+import com.digitalasset.canton.topology.transaction.ParticipantPermission
+
+val sync  = participanta.synchronizers.id_of("local")
+val store = TopologyStoreId.Synchronizer(sync)
+val A     = participanta.id
+val B     = participantb.id
+val runId = System.currentTimeMillis().toString
+println(s"== synchronizer=$sync\n== A=$A\n== B=$B\n== run=$runId")
+
+def proposals(node: ParticipantReference, p: PartyId) =
+  node.topology.party_to_participant_mappings.list(store, proposals = true, filterParty = p.filterString)
+def authorized(node: ParticipantReference, p: PartyId) =
+  node.topology.party_to_participant_mappings.list(store, proposals = false, filterParty = p.filterString)
+
+def fmt(r: ListPartyToParticipantResult) =
+  s"serial=${r.context.serial} " +
+  s"hosts=${r.item.participants.map(h => h.participantId.uid.identifier.str + ":" + h.permission).mkString(",")} " +
+  s"signedBy=${r.context.signedBy.map(_.toString.take(12)).toList.mkString(",")}"
+
+def dump(label: String, p: PartyId): Unit = {
+  println(s"-- $label")
+  for ((n, node) <- Seq("A" -> participanta, "B" -> participantb)) {
+    proposals(node, p).foreach(r => println(s"   $n proposal   ${fmt(r)}"))
+    authorized(node, p).foreach(r => println(s"   $n authorized ${fmt(r)}"))
+  }
+}
+
+def waitFor(timeoutSec: Int = 30)(cond: => Boolean): Option[Long] = {
+  val t0 = System.currentTimeMillis()
+  while (!cond && System.currentTimeMillis() - t0 < timeoutSec * 1000L) Thread.sleep(100)
+  if (cond) Some(System.currentTimeMillis() - t0) else None
+}
+
+val results = scala.collection.mutable.ListBuffer.empty[(String, String, Boolean)]
+def check(caseName: String, what: String, ok: Boolean): Unit = {
+  println(s"   [${if (ok) "PASS" else "FAIL"}] $what")
+  results += ((caseName, what, ok))
+}
+
+def runCase(name: String, party: PartyId, hosts: Seq[(ParticipantId, ParticipantPermission)]): Unit = {
+  val target = hosts.map(_._1).toSet
+  println(s"\n================ $name\n   party=$party target=${hosts.map(_._1.uid.identifier.str).mkString("+")}")
+  dump("before", party)
+
+  // a) A 에서만 제안
+  participanta.topology.party_to_participant_mappings.propose(party, hosts, store = store, synchronize = None)
+
+  // b) B 가 synchronizer 를 통해 pending proposal 을 받는지
+  val seen = waitFor()(proposals(participantb, party).exists(_.item.participants.map(_.participantId).toSet == target))
+  dump("after A proposed", party)
+  check(name, s"B received pending proposal (${seen.map(_ + "ms").getOrElse("timeout")})", seen.isDefined)
+  val onB = proposals(participantb, party).filter(_.item.participants.map(_.participantId).toSet == target)
+  check(name, "proposal on B is signed by A only", onB.nonEmpty && onB.forall(_.context.signedBy.toList == List(A.uid.namespace.fingerprint)))
+  check(name, "target mapping not yet authorized on B", !authorized(participantb, party).exists(_.item.participants.map(_.participantId).toSet == target))
+
+  // c) B 가 같은 mapping 을 제안(= 서명 추가)하면 확정되는지
+  participantb.topology.party_to_participant_mappings.propose(party, hosts, store = store, synchronize = None)
+  def done(node: ParticipantReference) =
+    authorized(node, party).exists(_.item.participants.map(_.participantId).toSet == target) && proposals(node, party).isEmpty
+  check(name, "authorized on A after B co-signed", waitFor()(done(participanta)).isDefined)
+  check(name, "authorized on B after B co-signed", waitFor()(done(participantb)).isDefined)
+  dump("after B co-signed", party)
+}
+
+val sub = ParticipantPermission.Submission
+
+runCase("CASE1 new party -> B only",
+  PartyId.tryCreate(s"alice-$runId", participanta.namespace), Seq(B -> sub))
+
+runCase("CASE2 existing A party -> A+B (multi-host)",
+  participanta.parties.enable(s"bob-$runId"), Seq(A -> sub, B -> sub))
+
+runCase("CASE3 existing A party -> B only (move)",
+  participanta.parties.enable(s"carol-$runId"), Seq(B -> sub))
+
+println("\n================ SUMMARY")
+results.groupBy(_._1).toSeq.sortBy(_._1).foreach { case (c, rs) =>
+  println(s"   ${if (rs.forall(_._3)) "PASS" else "FAIL"}  $c")
+}
+val failed = results.filterNot(_._3)
+if (failed.nonEmpty) throw new RuntimeException(s"${failed.size} check(s) failed: " + failed.map(f => f._1 + " / " + f._2).mkString("; "))
+println("PTP PROPAGATION TEST PASSED")

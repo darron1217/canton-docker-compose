@@ -1,0 +1,39 @@
+# 루트 docker-compose.yaml 위에 얹어 participant B 를 추가하는 override.
+# 상대 경로는 프로젝트 디렉터리(루트 docker-compose.yaml 위치) 기준입니다.
+services:
+  postgres:
+    volumes:
+      - ./examples/ptp-propagation/config/postgres-init-b.sql:/docker-entrypoint-initdb.d/init-b.sql:ro
+
+  participantb:
+    image: europe-docker.pkg.dev/da-images/public/docker/canton-participant:${CANTON_VERSION}
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      LOG_LEVEL_STDOUT: INFO
+      LOG_LEVEL_CANTON: INFO
+      PARTICIPANT_ADMIN_AUDIENCE: ${PARTICIPANT_ADMIN_AUDIENCE}
+    volumes:
+      - ./examples/ptp-propagation/config/participant-b.conf:/app/app.conf:ro
+      - ./keys/public:/keys:ro
+    depends_on:
+      postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "5061"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+      start_period: 20s
+
+  bootstrap:
+    entrypoint: ["/scripts/remote-console.sh", "run", "/example/scripts/bootstrap.canton", "--no-tty"]
+    volumes:
+      - ./examples/ptp-propagation/config/remote.conf:/config/remote.conf:ro
+      - ./examples/ptp-propagation:/example:ro
+    depends_on:
+      participantb: { condition: service_healthy }
+
+  console:
+    volumes:
+      - ./examples/ptp-propagation/config/remote.conf:/config/remote.conf:ro
+      - ./examples/ptp-propagation:/example:ro

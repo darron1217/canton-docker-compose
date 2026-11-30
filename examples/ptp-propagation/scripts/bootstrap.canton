@@ -1,0 +1,24 @@
+// synchronizer 를 초기화하고 participant A, B 를 같은 synchronizer 에 연결합니다 (재실행해도 안전).
+import com.digitalasset.canton.config.RequireTypes.PositiveInt
+import com.digitalasset.canton.version.ProtocolVersion
+
+val synchronizerName = "local"
+
+if (!sequencer.health.initialized()) {
+  bootstrap.synchronizer(
+    synchronizerName,
+    sequencers = Seq(sequencer),
+    mediators = Seq(mediator),
+    synchronizerOwners = Seq(sequencer),
+    synchronizerThreshold = PositiveInt.one,
+    staticSynchronizerParameters = StaticSynchronizerParameters.defaultsWithoutKMS(ProtocolVersion.latest),
+  )
+}
+
+Seq(participanta, participantb).foreach { p =>
+  if (!p.synchronizers.list_registered().exists(_._1.synchronizerAlias.unwrap == synchronizerName))
+    p.synchronizers.connect_local(sequencer, alias = synchronizerName)
+}
+
+participanta.health.ping(participantb)
+println("bootstrap complete: A=" + participanta.id + " B=" + participantb.id)

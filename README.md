@@ -77,6 +77,10 @@ docker compose run --rm console
 - 3.7.1 에서 `admin-api.max-token-lifetime` (서버 단위 설정)은 토큰을 거부하지 않았고 (HS256 구성에서 확인),
   `auth-services` 항목 안의 `max-token-life` 만 실제로 토큰을 거부했습니다.
 
+## 예제
+
+- [examples/ptp-propagation](examples/ptp-propagation/README.md): participant B 를 추가하고, A 에만 제출한 PartyToParticipant proposal 이 synchronizer 를 거쳐 B 에 pending 상태로 전달되는지 확인
+
 ## 정리
 
 ```sh
